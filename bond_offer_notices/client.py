@@ -30,14 +30,23 @@ def _is_ssl_error(exc: BaseException) -> bool:
     return "certificate" in blob or "ssl" in blob or "tls" in blob
 
 
-def get_bytes(url: str, *, timeout: float = DEFAULT_TIMEOUT, attempts: int = 3) -> bytes:
+def get_bytes(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    attempts: int = 3,
+    data: bytes | None = None,
+    content_type: str | None = None,
+) -> bytes:
     global _prefer_insecure
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json,text/html;q=0.9,*/*;q=0.8"}
+    if content_type:
+        headers["Content-Type"] = content_type
     last_error: Exception | None = None
     insecure = _prefer_insecure
     for attempt in range(1, attempts + 1):
         try:
-            request = urllib.request.Request(url, headers=headers)
+            request = urllib.request.Request(url, data=data, headers=headers)
             context = ssl._create_unverified_context() if insecure else ssl.create_default_context()
             with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
                 if insecure:
