@@ -37,6 +37,7 @@ def _blank_issue() -> dict:
         "trading_code": None,
         "registration_number": None,
         "security_name": None,
+        "series": None,
         "issuer_name": None,
         "event_date": None,
         "agent_name": None,
@@ -159,7 +160,7 @@ def _label(value: str) -> str | None:
         return "isin"
     if "торговый код" in text:
         return "trading_code"
-    if "регистрационный номер" in text:
+    if "регистрационный номер" in text or "государственный регистрационный" in text:
         return "registration_number"
     if text.startswith("код расчетов"):
         return "settlement"
@@ -241,7 +242,7 @@ def _consume_kv_table(table: list[list[str]]) -> list[dict]:
         elif key == "trading_code":
             issue["trading_code"] = fold_latin(re.sub(r"\s+", "", value))
         elif key == "registration_number":
-            issue["registration_number"] = value.split()[0]
+            issue["registration_number"] = _registration_number(value)
         elif key == "settlement":
             _apply_settlement(issue, value)
             issue["evidence"]["settlement"] = value
@@ -314,6 +315,187 @@ def _consume_headerless_multi(table: list[list[str]]) -> list[dict]:
             issue["evidence"]["conditions"] = re.sub(r"\s+", " ", row[5])[:300]
         issues.append(issue)
     return issues
+
+
+_LEGAL = r"(?:ПАО|ОАО|ЗАО|НАО|АО|ООО|АКБ|НКО|МФК|КБ)"
+_TITLE_ISSUER_RE = re.compile(
+    rf"(?:еврооблигац\w+|облигац\w+)\s+(?:серии\s+\S+\s+)?({_LEGAL}\b.+?)(?=\s+с\s+\d|\s+на\s+\d|\s+\d{{1,2}}\s+[а-я]|\s*$)",
+    re.I,
+)
+_SEC_ISSUER_RE = re.compile(
+    rf"(?:биржев\w+|корпоративн\w+)\s+(\S+)\s+({_LEGAL}\b.+)$",
+    re.I,
+)
+_MINFIN_RE = re.compile(r"\b(Минфин\w*\s+.+)$", re.I)
+_SERIES_LABELED_RE = re.compile(r"серии\s+([0-9A-ZА-Я][0-9A-ZА-Я.\-]{1,40})", re.I)
+_SERIES_AFTER_KIND_RE = re.compile(
+    r"(?:биржев\w+|корпоративн\w+)\s+([0-9A-ZА-Я][0-9A-ZА-Я.\-]{1,40})\b",
+    re.I,
+)
+_RECEIVED_FROM_RE = re.compile(
+    rf"полученного от\s+({_LEGAL}\b[^,.]{{2,160}})",
+    re.I,
+)
+
+
+def _series_token(token: str) -> str | None:
+    token = (token or "").strip(" .,;")
+    if not token or len(token) > 40:
+        return None
+    if token.upper() in {"ПАО", "ОАО", "ЗАО", "НАО", "АО", "ООО", "АКБ", "НКО", "МФК", "КБ"}:
+        return None
+    if not re.search(r"\d", token) and "-" not in token:
+        return None
+    return token
+
+
+def _series_from(text: str) -> str | None:
+    labeled = _SERIES_LABELED_RE.search(text or "")
+    if labeled:
+        return _series_token(labeled.group(1))
+    short = _SERIES_AFTER_KIND_RE.search(text or "")
+    if short:
+        return _series_token(short.group(1))
+    return None
+
+
+def _trim_issuer(value: str) -> str | None:
+    text = _clean_name(value)
+    text = re.split(r"\s+(?:о|об|с|на|в)\s+", text, maxsplit=1, flags=re.I)[0].strip(" .")
+    return text or None
+
+
+def _issuer_from_security_name(name: str) -> str | None:
+    if not name:
+        return None
+    match = _SEC_ISSUER_RE.search(name)
+    if match:
+        return _trim_issuer(match.group(2))
+    ministry = _MINFIN_RE.search(name)
+    if ministry:
+        return _trim_issuer(ministry.group(1))
+    if "облигац" not in norm(name) and re.search(r"[A-Za-zА-Яа-я]", name) and len(name.strip()) > 4:
+        return _trim_issuer(name)
+    return None
+
+
+def _issuer_from_title(title: str) -> str | None:
+    match = _TITLE_ISSUER_RE.search(title or "")
+    if not match:
+        return None
+    return _trim_issuer(match.group(1))
+
+
+def _issuer_from_received(text: str) -> str | None:
+    match = _RECEIVED_FROM_RE.search(text or "")
+    if not match:
+        return None
+    return _trim_issuer(match.group(1))
+
+
+def _apply_identity(issue: dict, title: str, text: str) -> None:
+    if not issue.get("issuer_name"):
+        issue["issuer_name"] = (
+            _issuer_from_security_name(issue.get("security_name") or "")
+            or _issuer_from_title(title)
+            or _issuer_from_received(text)
+        )
+    if not issue.get("series"):
+        issue["series"] = _series_from(issue.get("security_name") or "") or _series_from(title)
+    if issue.get("registration_number") and not issue["evidence"].get("registration_number_source"):
+        issue["evidence"]["registration_number_source"] = "notice"
+
+
+def _registration_number(value: str) -> str | None:
+    raw = re.split(r"\s+от\s+", value or "", maxsplit=1, flags=re.I)[0]
+    compact = re.sub(r"[^0-9A-Z-]", "", fold_latin(raw))
+    if re.fullmatch(r"[0-9][0-9A-Z-]{5,}", compact):
+        return compact
+    return None
+
+
+def _is_reg_list(table: list[list[str]]) -> bool:
+    if len(table) < 2:
+        return False
+    header = norm(" ".join(table[0]))
+    return "регистрационный номер" in header and ("торговый код" in header or "isin" in header)
+
+
+def _consume_reg_list(table: list[list[str]]) -> list[dict]:
+    header = [norm(cell) for cell in table[0]]
+    issues = []
+    for row in table[1:]:
+        padded = row + [""] * (len(header) - len(row))
+        cells = dict(zip(header, padded))
+        reg = _registration_number(_cell(cells, "регистрационный номер"))
+        code = fold_latin(re.sub(r"\s+", "", _cell(cells, "торговый код") or _cell(cells, "isin")))
+        name = _clean_name(_cell(cells, "наименование"))
+        if not reg and not ISIN_RE.fullmatch(code or ""):
+            continue
+        issue = _blank_issue()
+        issue["registration_number"] = reg
+        if ISIN_RE.fullmatch(code or ""):
+            issue["isin"] = code
+            issue["trading_code"] = code
+        elif code:
+            issue["trading_code"] = code
+        issue["security_name"] = name or None
+        price = _cell(cells, "цена")
+        if price:
+            _apply_price(issue, price)
+        issues.append(issue)
+    return issues
+
+
+_SHARED_FIELDS = (
+    "issuer_name",
+    "agent_name",
+    "buyer_name",
+    "participant_role",
+    "participant_name_raw",
+    "participant_name_normalized",
+    "mc_code_raw",
+    "participant_mc_code",
+    "participant_source",
+    "settlement_code_raw",
+    "settlement_code",
+    "settlement_mode",
+    "settlement_currency",
+    "currency_raw",
+    "trading_mode",
+    "purchase_form",
+    "lot_size",
+    "purchase_price",
+    "purchase_price_unit",
+    "collection_start_date",
+    "collection_end_date",
+    "activation_date",
+    "activation_time",
+    "event_date",
+)
+
+
+def _copy_shared_fields(issues: list[dict], donors: list[dict]) -> None:
+    donor = next(
+        (
+            item
+            for item in donors
+            if item.get("participant_mc_code") or item.get("agent_name") or item.get("buyer_name") or item.get("settlement_code")
+        ),
+        donors[0] if donors else None,
+    )
+    if donor is None:
+        return
+    for issue in issues:
+        for field in _SHARED_FIELDS:
+            if issue.get(field) in (None, "", []) and donor.get(field) not in (None, "", []):
+                issue[field] = donor[field]
+        if not issue["settlement_codes"] and donor.get("settlement_codes"):
+            issue["settlement_codes"] = list(donor["settlement_codes"])
+        if not issue["collection_days"] and donor.get("collection_days"):
+            issue["collection_days"] = list(donor["collection_days"])
+        if not issue["execution_days"] and donor.get("execution_days"):
+            issue["execution_days"] = list(donor["execution_days"])
 
 
 def _is_isin_catalog(table: list[list[str]]) -> bool:
@@ -416,7 +598,7 @@ def _fill_from_prose(issue: dict, text: str, *, overwrite: bool) -> None:
     if empty("registration_number"):
         match = _REG_RE.search(text)
         if match:
-            issue["registration_number"] = match.group(1).rstrip(".,;")
+            issue["registration_number"] = _registration_number(match.group(1))
     if empty("trading_mode"):
         match = re.search(r"режиме торгов\s*[«\"]([^»\"]+)[»\"]", text, flags=re.I)
         if match:
@@ -596,7 +778,25 @@ def parse_notice(notice_id: int, title: str, published_at: str, html: str) -> di
     template = _template(title, tables)
     action_type = _classify(title, text, template)
     issues: list[dict] = []
-    if template == "multi_table":
+    reg_tables = [table for table in tables if _is_reg_list(table)]
+    if reg_tables and template != "multi_table":
+        for table in reg_tables:
+            issues.extend(_consume_reg_list(table))
+        shared: list[dict] = []
+        reg_ids = {id(table) for table in reg_tables}
+        for table in tables:
+            if id(table) in reg_ids:
+                continue
+            if any(_is_multi_header(row) for row in table):
+                issues.extend(_consume_multi_table(table))
+            else:
+                shared.extend(_consume_kv_table(table))
+        _copy_shared_fields(issues, shared)
+        if not issues:
+            issues = [_blank_issue()]
+        for issue in issues:
+            _fill_from_prose(issue, text, overwrite=False)
+    elif template == "multi_table":
         for table in tables:
             if any(_is_multi_header(row) for row in table):
                 issues.extend(_consume_multi_table(table))
@@ -638,6 +838,7 @@ def parse_notice(notice_id: int, title: str, published_at: str, html: str) -> di
             issue["evidence"]["trading_code_equals_isin"] = True
         if issue["trading_code"] and not issue["isin"] and ISIN_RE.fullmatch(issue["trading_code"] or ""):
             issue["evidence"]["trading_code_isin_shaped_but_unlabeled"] = True
+        _apply_identity(issue, title, text)
 
     related = [int(item) for item in _RELATED_RE.findall(html or "") if int(item) != int(notice_id)]
     # Footer links are not notice links; the regex is limited to /n{id}.

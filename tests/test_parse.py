@@ -179,6 +179,70 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parsed["issues"][0]["settlement_code"], "Z0")
         self.assertEqual(parsed["issues"][0]["settlement_currency"], "RUB")
 
+    def test_reg_list_keeps_number_series_and_shared_agent(self) -> None:
+        html = """
+        <p>Уведомление о выкупе, полученного от ООО "Совкомбанк Лизинг".</p>
+        <table>
+        <tr><td>№ п/п</td><td>Наименование ценной бумаги</td><td>Регистрационный номер выпуска</td><td>Торговый код</td></tr>
+        <tr><td>1</td><td>биржевые облигации процентные серии БО-П08</td><td>4B02-08-00303-R-001P</td><td>RU000A10AHM8</td></tr>
+        <tr><td>2</td><td>биржевые облигации процентные серии БО-П09</td><td>4B0221401481B001P от 31.12.2019 г.</td><td>RU000A10B3W0</td></tr>
+        </table>
+        <table>
+        <tr><td>Наименование Агента, выкупающего облигации</td><td>ПАО "Совкомбанк" (идентификатор в системе торгов – MC0253800000)</td></tr>
+        <tr><td>Код расчетов</td><td>Z0</td></tr>
+        <tr><td>Размер лота</td><td>1 облигация</td></tr>
+        </table>
+        """
+        parsed = parse_notice(
+            99106,
+            'О порядке приобретения отдельных облигаций ООО "Совкомбанк Лизинг" с 08 апреля 2026 год',
+            "2026-04-07",
+            html,
+        )
+        self.assertEqual(len(parsed["issues"]), 2)
+        first, second = parsed["issues"]
+        self.assertEqual(first["registration_number"], "4B02-08-00303-R-001P")
+        self.assertEqual(second["registration_number"], "4B0221401481B001P")
+        self.assertEqual(first["isin"], "RU000A10AHM8")
+        self.assertEqual(first["series"], "БО-П08")
+        self.assertEqual(second["series"], "БО-П09")
+        self.assertEqual(first["issuer_name"], 'ООО "Совкомбанк Лизинг"')
+        self.assertEqual(second["issuer_name"], 'ООО "Совкомбанк Лизинг"')
+        self.assertEqual(first["agent_name"], 'ПАО "Совкомбанк"')
+        self.assertEqual(first["participant_mc_code"], "MC0253800000")
+        self.assertEqual(first["settlement_code"], "Z0")
+        self.assertEqual(first["lot_size"], "1 облигация")
+        self.assertEqual(first["evidence"]["registration_number_source"], "notice")
+
+    def test_security_name_supplies_issuer_and_series(self) -> None:
+        html = """
+        <table>
+        <tr><td>Дата выкупа</td><td>ISIN код выпуска ценной бумаги</td><td>Наименование выпуска ценной бумаги</td>
+        <td>Наименование участника торгов - покупателя ценных бумаг</td><td>Идентификатор участника торгов - покупателя ценных бумаг</td></tr>
+        <tr><td>10.01.2022</td><td>RU000A0ZZBV2</td><td>Облигация биржевая БО-08 ПАО "ЛК "Европлан"</td><td>ПАО "Совкомбанк"</td><td>MC0253800000</td></tr>
+        <tr><td>12.01.2022</td><td>RU000A0JU0B2</td><td>Облигация биржевая БО-01 АКБ "Держава" ПАО</td><td>АКБ "Держава" ПАО</td><td>MC0012900000</td></tr>
+        </table>
+        """
+        parsed = parse_notice(39415, "О проведении выкупа облигаций в период с 10 по 14 января 2022 года", "2022-01-06", html)
+        self.assertEqual(parsed["template"], "multi_table")
+        self.assertEqual(parsed["issues"][0]["issuer_name"], 'ПАО "ЛК "Европлан"')
+        self.assertEqual(parsed["issues"][0]["series"], "БО-08")
+        self.assertEqual(parsed["issues"][1]["issuer_name"], 'АКБ "Держава" ПАО')
+        self.assertEqual(parsed["issues"][1]["series"], "БО-01")
+        self.assertIsNone(parsed["issues"][0]["registration_number"])
+
+    def test_title_issuer_when_security_name_has_no_legal_form(self) -> None:
+        html = "<p>Выкуп отменяется.</p>"
+        parsed = parse_notice(
+            92244,
+            'Об отмене выкупа облигаций серии 001P-01 ООО "Совкомбанк Факторинг"',
+            "2025-07-01",
+            html,
+        )
+        issue = parsed["issues"][0]
+        self.assertEqual(issue["issuer_name"], 'ООО "Совкомбанк Факторинг"')
+        self.assertEqual(issue["series"], "001P-01")
+
 
 if __name__ == "__main__":
     unittest.main()

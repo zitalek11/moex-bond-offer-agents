@@ -21,12 +21,14 @@ sys.path.insert(0, str(ROOT))
 
 from bond_offer_notices.client import FetchError
 from bond_offer_notices.discover import collect_relevant, fetch_notice, title_is_relevant
+from bond_offer_notices.regnumbers import fill_missing_regnumbers
 from bond_offer_notices.xlsx_export import write_xlsx
 from run_poc import FIXTURES, build_notice, cross_check, load_fixture
 
 LOG = logging.getLogger("bond_offer_export")
 CACHE = ROOT / "cache" / "notices"
 INDEX_PATH = ROOT / "cache" / "notice-index-full.jsonl"
+REGNUMBER_CACHE = ROOT / "cache" / "regnumbers.json"
 
 INSTRUMENT_COLUMNS = [
     "source_url",
@@ -34,9 +36,11 @@ INSTRUMENT_COLUMNS = [
     "event_date",
     "issuer_name",
     "security_name",
+    "series",
     "isin",
     "trading_code",
     "registration_number",
+    "registration_number_source",
     "participant_role",
     "agent_name",
     "buyer_name",
@@ -48,10 +52,19 @@ INSTRUMENT_COLUMNS = [
     "currency",
     "purchase_price_pct",
     "trading_mode",
+    "purchase_form",
+    "lot_size",
     "collection_start",
     "collection_end",
+    "collection_time_start",
+    "collection_time_end",
+    "collection_schedule",
     "activation_date",
     "activation_time",
+    "execution_time_start",
+    "execution_time_end",
+    "execution_schedule",
+    "additional_conditions",
     "corporate_action_type",
     "template",
     "parsing_result",
@@ -118,17 +131,33 @@ def fetch_all(rows: list[dict], *, pause_s: float) -> tuple[list[dict], list[dic
     return loaded, failures
 
 
+def _schedule(days: list | None) -> str:
+    parts = []
+    for day in days or []:
+        date = day.get("date") or ""
+        if not date:
+            continue
+        start = day.get("time_start") or ""
+        end = day.get("time_end") or ""
+        clock = f"{start}-{end}" if start or end else ""
+        parts.append(f"{date} {clock}".strip())
+    return "; ".join(parts)
+
+
 def instrument_row(issue: dict) -> list:
     notes = "; ".join(issue.get("notes") or [])
+    evidence = issue.get("evidence") or {}
     return [
         issue.get("source_url") or "",
         issue.get("source_published_at") or "",
         issue.get("event_date") or "",
         issue.get("issuer_name") or "",
         issue.get("security_name") or "",
+        issue.get("series") or "",
         issue.get("isin") or "",
         issue.get("trading_code") or "",
         issue.get("registration_number") or "",
+        evidence.get("registration_number_source") or "",
         issue.get("participant_role") or "",
         issue.get("agent_name") or "",
         issue.get("buyer_name") or "",
@@ -140,10 +169,19 @@ def instrument_row(issue: dict) -> list:
         issue.get("settlement_currency") or "",
         issue.get("purchase_price") or "",
         issue.get("trading_mode") or "",
+        issue.get("purchase_form") or "",
+        issue.get("lot_size") or "",
         issue.get("collection_start_date") or "",
         issue.get("collection_end_date") or "",
+        issue.get("collection_time_start") or "",
+        issue.get("collection_time_end") or "",
+        _schedule(issue.get("collection_days")),
         issue.get("activation_date") or "",
         issue.get("activation_time") or "",
+        issue.get("execution_time_start") or "",
+        issue.get("execution_time_end") or "",
+        _schedule(issue.get("execution_days")),
+        issue.get("additional_conditions") or "",
         issue.get("corporate_action_type") or "",
         issue.get("template") or "",
         issue.get("parsing_result") or "",
@@ -195,6 +233,18 @@ def about_rows(summary: dict) -> list[list]:
             "coverage",
             "Все уведомления ленты sitenews с заголовком про выкуп или приобретение облигаций до указанной даты. Это не справочник всех выпусков MOEX.",
         ],
+        [
+            "issuer_rule",
+            "Эмитент берётся из строки «Наименование эмитента», иначе из названия выпуска или заголовка, если там есть организационно-правовая форма (ПАО, АО, ООО, АКБ и похожие) или «Минфин». Иначе из «полученного от …». Без такой формы ячейка пустая.",
+        ],
+        [
+            "regnumber_rule",
+            "Регистрационный номер из уведомления. Если в тексте его нет, а ISIN есть — из ISS securities description REGNUMBER. registration_number_source: notice или iss.",
+        ],
+        [
+            "nominal",
+            "Сумма номинала в этих уведомлениях не указана. В тексте есть только цена в процентах от номинала.",
+        ],
     ]
 
 
@@ -218,6 +268,8 @@ def load_saved_index() -> list[dict]:
 def export(until: str, xlsx_path: Path, *, pause_s: float, reuse_index: bool) -> dict:
     rows = load_saved_index() if reuse_index else discover_index(until)
     notices, failures = fetch_all(rows, pause_s=pause_s)
+    filled_reg = fill_missing_regnumbers(notices, REGNUMBER_CACHE)
+    LOG.info("registration numbers filled from ISS: %s", filled_reg)
     cross_check(notices)
     issues = [issue for notice in notices for issue in notice["issues"]]
     summary = {
